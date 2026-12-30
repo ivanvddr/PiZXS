@@ -21,13 +21,21 @@
  *     2. zxDisplay.beginFrame()                  — attende buffer libero
  *     3. spectrum.runFrame()                     — Z80 + scanline decode + audio
  *        Dentro runFrame(): ogni 224 T-state viene chiamato
- *        zxDisplay.decodeScanline() esattamente come fa la ULA reale.
+ *        zxDisplay.decodeScanline() esattamente come fa la ULA reale;
+ *        ogni 8 righe audioOut.pace() si allinea al DMA audio.
  *        Al termine: zxDisplay.commitFrame() marca il buffer pronto.
  *
  *   core1:
- *     setup1(): TFT_eSPI + DMA, PWM + DMA audio + IRQ DMA (sul NVIC di core1)
+ *     setup1(): TFT_eSPI + DMA
  *     loop1():  zxDisplay.task() — espande 4bpp via LUT, push DMA al display
- *               L'audio e' completamente automatico via IRQ DMA.
+ *
+ * AUDIO E TEMPO REALE (come Pi64 / PiMSX):
+ *   - Uscita predefinita I2S -> MAX98357A (BCLK GP26, LRCLK GP27, DIN GP28), stessi pin
+ *     del Pi64; in alternativa PWM su GP15 -> filtro RC -> PAM8403 (AUDIO_OUTPUT in ZXConfig.h).
+ *     Con I2S la tastiera PS/2 passa a CLK GP15 / DATA GP14 (come Pi64).
+ *   - Il beeper e' integrato sul tempo emulato (fronti al T-state esatto) e il DMA audio,
+ *     cadenzato dal quarzo, consuma i campioni a velocita' reale: quando l'emulazione e'
+ *     in anticipo aspetta. E' l'audio a dettare i 50 Hz, non piu' micros().
  *
  * RENDERING SCANLINE-ACCURATE:
  *   La ULA reale legge la RAM durante T=14336..57343 (192 linee × 224 T-state).
@@ -41,16 +49,19 @@
  *   - TFT_eSPI (Bodmer), User_Setup.h configurato per ILI9341 + DMA (vedi README)
  *   - Core RP2040 di Earle Philhower (LittleFS, multicore, hardware/pwm.h, dma.h)
  *
- * ROM: caricare bios con nome "rom48.rom" (16384 byte) via LittleFS Upload Tool nella cartella
- *      /data dello sketch.
+ * ROM: "rom48.rom" (16384 byte, BIOS + BASIC 48K). Cercata prima su SD in /PiZXS/rom/rom48.rom,
+ *      in fallback in LittleFS (/PiZXS/rom/rom48.rom, poi /rom48.rom delle versioni precedenti),
+ *      caricabile con il LittleFS Upload Tool dalla cartella /data dello sketch.
  */
 
 #include "ZXConfig.h"
 #include "Spectrum.h"
 #include "ZXDisplay.h"
-#include "ZXAudio.h"
+#include "AudioOut.h"
+#include "AudioVolume.h"
 #include "ZXKeyboard.h"
 #include "ZXJoystick.h"
+#include "JoystickRouter.h"
 #include <hardware/clocks.h>
 #include "hardware/vreg.h"    // Per vreg_set_voltage
 #include "hardware/clocks.h"  // Per clock_configure e clk_peri
@@ -128,6 +139,14 @@ bool avviaGioco(const char* path) {
 
     if (zxLoader.getTipoMedia() == ZXMEDIA_SNAPSHOT) {
         spectrum.setBorder(border);
+#if ZX_JOY_FROM_SNAPSHOT
+        // Interfaccia joystick dichiarata dallo snapshot (il messaggio "JOY: ..." la mostra)
+        const int8_t joy = zxLoader.getJoystickSnapshot();
+        if (joy >= 0) {
+            g_joyPort = (uint8_t)joy;
+            Serial.printf("Joystick dallo snapshot: %s\n", joyPortName(g_joyPort));
+        }
+#endif
     }
     return true;
 }
@@ -276,6 +295,9 @@ void setup() {
 
     zxJoystick.begin();
 
+    // Volume salvato (EEPROM) -> guadagno audio
+    audioVolumeInit();
+
     menu = new ZXMenu(&tft, &zxJoystick);
 
         //Imposta logo
@@ -313,103 +335,98 @@ void loop() {
 
 void ZXsetup() {
 
-    core1CanStart = true;
-
-    if (!spectrum.begin()) {
-        Serial.println("[FATAL] ROM 48K mancante in LittleFS.");
+    // ROM 48K: SD (/PiZXS/rom/rom48.rom) con fallback LittleFS, come i file di gioco.
+    // Prima di avviare core1: il display e' ancora di core0 e si puo' mostrare l'errore.
+    if (!zxLoader.caricaROMSistema(spectrum.romData(), Spectrum::ROM_SIZE)) {
+        Serial.println("[FATAL] ROM 48K non trovata (SD " ZX_SYSTEM_ROM_PATH ", LittleFS).");
+        tft.fillScreen(TFT_LIGHTGREY);
+        tft.setTextColor(TFT_RED);
+        tft.setTextSize(2);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString("ROM 48K NOT FOUND!", 160, 105);
+        tft.setTextSize(1);
+        tft.setTextColor(TFT_BLACK);
+        tft.drawString("SD: " ZX_SYSTEM_ROM_PATH, 160, 135);
+        tft.drawString("or LittleFS: " ZX_SYSTEM_ROM_PATH " / " ZX_SYSTEM_ROM_LEGACY, 160, 150);
         while (true) delay(1000);
     }
 
+    core1CanStart = true;
+
+    spectrum.begin();
+
     zxKeyboard.begin();
+
+    // Joystick singolo + pulsante di switch interfaccia (come Pi64)
+    joyPortBegin();
+
+    // Uscita audio su core0 (l'IRQ DMA gira qui). Da ora il tempo reale lo detta l'audio.
+    Serial.println("Init audio " AUDIO_OUT_NAME "...");
+    if (!audioOut.begin()) {
+        Serial.println("WARNING: audio non avviato, pacing di riserva sul timer del Pico");
+    }
 
     Serial.println("ZX Spectrum 48K — avviato.");
 }
 
 
+// Un frame Spectrum: input, attesa del buffer video, Z80 + ULA + audio.
+// Il tempo reale NON viene piu' da micros(): runFrame() si allinea al DMA audio
+// (audioOut.pace() ogni 8 righe), come Pi64 e PiMSX.
+static void ZXrunOneFrame() {
+    // 1. Input: matrice tastiera e joystick aggiornati PRIMA che la CPU giri
+    //    (joyPortService: switch interfaccia richiesto dal pulsante + messaggio a schermo)
+    zxKeyboard.poll();
+    joyPortService();
+    zxJoystick.poll();
+
+    // 2. Attende che il buffer di scrittura sia libero (di solito istantaneo)
+    zxDisplay.beginFrame();
+
+    // 3. Esegue un frame completo:
+    //    - triggerINT() a T=0 (finestra di 32 T-state come la ULA)
+    //    - step() per 69888 T-state
+    //    - decodeScanline() per ogni riga nel momento ULA corretto (T=14336+n*224)
+    //    - audio del beeper + pacing sul DMA audio ogni 8 righe
+    //    - commitFrame() al termine
+    spectrum.runFrame();
+
+#if PROFILE_STATS
+    static uint32_t frames = 0;
+    static uint32_t statsT0 = time_us_32();
+    static uint32_t lastWait = 0;
+    static uint32_t lastTrips = 0;
+    if (++frames % 250 == 0) {
+        const uint32_t now = time_us_32();
+        const uint32_t elapsed = now - statsT0;
+        const uint32_t waited = audioOut.stats.waitUs - lastWait;
+        statsT0 = now;
+        lastWait = audioOut.stats.waitUs;
+        Serial.printf("[emu] %u fps x100, cpu libera %u%%, fill %u/%u, guardrail %u (filler %u), drop %u\n",
+                      (unsigned)(250ULL * 100000000ULL / (elapsed ? elapsed : 1)),
+                      (unsigned)(elapsed ? 100ULL * waited / elapsed : 0),
+                      (unsigned)audioOut.fillFrames(), (unsigned)AUDIO_RING_FRAMES,
+                      (unsigned)(audioOut.stats.guardTrips - lastTrips),
+                      (unsigned)audioOut.stats.fillerSamples,
+                      (unsigned)audioOut.stats.dropped);
+        lastTrips = audioOut.stats.guardTrips;
+    }
+#endif
+}
+
 void ZXloop() {
-
-  while(true) {
-
-      /*
-      static uint32_t frameCount = 0;
-      static uint32_t t0 = millis();
-      frameCount++;
-      if (frameCount % 250 == 0) {
-          uint32_t elapsed = millis() - t0;
-          Serial.printf("250 frame emulati in %lu ms (atteso: 5000ms per 50Hz reale)\n", elapsed);
-          t0 = millis();
-      }*/
-
-        static uint32_t nextFrameMicros = micros();
-
-        // 1. Input: matrice tastiera e joystick aggiornati PRIMA che la CPU giri
-        zxKeyboard.poll();
-        zxJoystick.poll();
-
-        // 2. Attende che il buffer di scrittura sia libero (di solito istantaneo)
-        zxDisplay.beginFrame();
-
-        // 3. Esegue un frame completo:
-        //    - triggerINT() a T=0
-        //    - step() per 69888 T-state
-        //    - decodeScanline() per ogni riga nel momento ULA corretto (T=14336+n*224)
-        //    - commitFrame() al termine
-        //    - chiusura buffer audio
-        spectrum.runFrame();
-
-            nextFrameMicros += 20000;               // 1 frame = 20000us a 50Hz
-        int32_t remaining = (int32_t)(nextFrameMicros - micros());
-        if (remaining > 0) {
-            delayMicroseconds(remaining);
-        } else {
-            nextFrameMicros = micros();          // eravamo in ritardo, non accumulare debito
-        }
-
-  }
+    joyPortShowMessage();
+    while (true) {
+        ZXrunOneFrame();
+    }
 }
 
 void ZXloopGames() {
-
-  while(true) {
-
-      /*
-      static uint32_t frameCount = 0;
-      static uint32_t t0 = millis();
-      frameCount++;
-      if (frameCount % 250 == 0) {
-          uint32_t elapsed = millis() - t0;
-          Serial.printf("250 frame emulati in %lu ms (atteso: 5000ms per 50Hz reale)\n", elapsed);
-          t0 = millis();
-      }*/
-
-        static uint32_t nextFrameMicros = micros();
-
-        // 1. Input: matrice tastiera e joystick aggiornati PRIMA che la CPU giri
-        zxKeyboard.poll();
-        zxJoystick.poll();
-
-        // 2. Attende che il buffer di scrittura sia libero (di solito istantaneo)
-        zxDisplay.beginFrame();
-
-        // 3. Esegue un frame completo:
-        //    - triggerINT() a T=0
-        //    - step() per 69888 T-state
-        //    - decodeScanline() per ogni riga nel momento ULA corretto (T=14336+n*224)
-        //    - commitFrame() al termine
-        //    - chiusura buffer audio
-        spectrum.runFrame();
-
+    joyPortShowMessage();
+    while (true) {
+        ZXrunOneFrame();
         //zxLoader.aggiornaNastro(spectrum.cpu, spectrum.ram, setKeyWrapper);
-
-        nextFrameMicros += 20000;               // 1 frame = 20000us a 50Hz
-        int32_t remaining = (int32_t)(nextFrameMicros - micros());
-        if (remaining > 0) {
-            delayMicroseconds(remaining);
-        } else {
-            nextFrameMicros = micros();          // eravamo in ritardo, non accumulare debito
-        }
-
-  }
+    }
 }
 
 // ===========================================================================
@@ -419,11 +436,10 @@ void ZXloopGames() {
 void setup1() {
     while(!core1CanStart) { tight_loop_contents(); }
     zxDisplay.begin();
-    zxAudio.begin();   // Configura PWM+DMA audio e abilita IRQ DMA su QUESTO core
+    // L'audio (I2S/PWM + DMA) e' avviato da core0 in ZXsetup(): core1 pensa solo al display.
 }
 
 void loop1() {
     // Espande il frame 4bpp via LUT palette e lo pusha al display via DMA.
-    // L'audio e' completamente gestito dall'IRQ DMA, core1 non deve fare nulla.
     zxDisplay.task();
 }

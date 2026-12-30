@@ -14,7 +14,7 @@
  */
 
 #ifndef ZX_MENU_H
-#define ZXMENU_H
+#define ZX_MENU_H
 
 #include <TFT_eSPI.h>
 #include "ZXJoystick.h"
@@ -23,7 +23,8 @@
 enum MenuItem {
     MENU_BASIC = 0,
     MENU_GAME = 1,
-    MENU_ITEMS_COUNT = 2
+    MENU_VOLUME = 2,          // joystick sinistra/destra: regola il volume
+    MENU_ITEMS_COUNT = 3
 };
 
 // ===== AZIONI MENU =====
@@ -64,6 +65,11 @@ private:
     MenuItem selectedItem;
     MenuItem lastSelectedItem;
     
+    // Volume: salvato in flash dopo 1,5 s senza modifiche, o quando parte una modalita'
+    bool     volDirty;
+    uint32_t volChangedAt;
+    void     adjustVolume(int delta);
+
     // Debouncing joystick
     uint32_t lastJoyTime;
     static const uint32_t JOY_DEBOUNCE_MS = 200;

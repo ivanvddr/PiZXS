@@ -120,8 +120,7 @@ int Z80::execute(int cycles) {
     int executed = 0;
     while (executed < cycles) {
         if (pendingEI) {
-            pendingEI = false;
-            IFF1 = IFF2 = true;
+            pendingEI = false;     // istruzione dopo EI: nessun INT prima di eseguirla
             if (!halted) {
                 int c = executeInstruction();
                 executed    += c;
@@ -150,8 +149,7 @@ int Z80::execute(int cycles) {
                               intCount, PC, IM, (int)IFF1);
             }
             pendingINT = false;
-            IFF2 = IFF1;
-            IFF1       = false;
+            IFF1 = IFF2 = false;   // FIX: l'INT azzera ENTRAMBI gli IFF (NMI invece copia IFF1 in IFF2)
             halted     = false;
             push(PC);
             switch (IM) {
@@ -201,8 +199,7 @@ int Z80::step() {
         return c;
     }
     if (pendingEI) {
-        pendingEI = false;
-        IFF1 = IFF2 = true;
+        pendingEI = false;         // istruzione dopo EI: nessun INT prima di eseguirla
         if (!halted) {
             int c = executeInstruction();
             totalCycles += c;
@@ -231,8 +228,7 @@ int Z80::step() {
                           intCount, PC, IM, (int)IFF1);
         }
         pendingINT = false;
-        IFF2 = IFF1;
-        IFF1       = false;
+        IFF1 = IFF2 = false;   // FIX: l'INT azzera ENTRAMBI gli IFF (NMI invece copia IFF1 in IFF2)
         halted     = false;
         push(PC);
         int cost = 13;
@@ -446,6 +442,15 @@ uint8_t Z80::srl(uint8_t v) {
     return v;
 }
 
+// Flag di INI/IND/OUTI/OUTD (e ripetute): B e' gia' stato decrementato.
+// k = dato + (C+1 / C-1 per IN, L aggiornato per OUT)
+void Z80::blockIOFlags(uint8_t value, uint16_t k) {
+    F = sz53Table[B] |
+        ((value & 0x80) ? FLAG_N : 0) |
+        ((k > 0xFF) ? (FLAG_H | FLAG_C) : 0) |
+        parityTable[(k & 0x07) ^ B];
+}
+
 // ============================================================================
 // DECODER PRINCIPALE - CON SEPARAZIONE FETCH/EXEC
 // ============================================================================
@@ -491,7 +496,7 @@ int Z80::exec(uint8_t opcode) {
                     }
                 case 1:
                     if (q == 0) {           // LD rp,nn
-                        uint16_t nn = readByte(PC++) | (readByte(PC++) << 8);
+                        uint16_t nn = fetchWord();
                         switch (p) {
                             case 0: B=nn>>8; C=nn&0xFF; break;
                             case 1: D=nn>>8; E=nn&0xFF; break;
@@ -517,10 +522,10 @@ int Z80::exec(uint8_t opcode) {
                         case 1: A=readByte((B<<8)|C); return 7;
                         case 2: writeByte((D<<8)|E, A); return 7;
                         case 3: A=readByte((D<<8)|E); return 7;
-                        case 4: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); writeWord(a,(H<<8)|L); return 16; }
-                        case 5: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); uint16_t v=readWord(a); H=v>>8; L=v&0xFF; return 16; }
-                        case 6: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); writeByte(a,A); return 13; }
-                        case 7: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); A=readByte(a); return 13; }
+                        case 4: { uint16_t a=fetchWord(); writeWord(a,(H<<8)|L); return 16; }
+                        case 5: { uint16_t a=fetchWord(); uint16_t v=readWord(a); H=v>>8; L=v&0xFF; return 16; }
+                        case 6: { uint16_t a=fetchWord(); writeByte(a,A); return 13; }
+                        case 7: { uint16_t a=fetchWord(); A=readByte(a); return 13; }
                     }
                     break;
                 case 3:
@@ -580,19 +585,15 @@ int Z80::exec(uint8_t opcode) {
                             return 4;
                         }
                         case 4: { // DAA
-                            uint8_t corr = 0;
-                            uint8_t cflag = 0;
-                            if (F & FLAG_N) {
-                                if ((F & FLAG_H) || (A & 0x0F) > 9)  corr |= 0x06;
-                                if ((F & FLAG_C) || A > 0x99)        { corr |= 0x60; cflag = FLAG_C; }
-                                A -= corr;
-                            } else {
-                                if ((F & FLAG_H) || (A & 0x0F) > 9)  corr |= 0x06;
-                                if ((F & FLAG_C) || A > 0x99)        { corr |= 0x60; cflag = FLAG_C; }
-                                A += corr;
-                            }
-                            F = (F & FLAG_N) | cflag | sz53Table[A] | parityTable[A] |
-                                ((corr & 0x06) ? FLAG_H : 0);
+                            // FIX (da PiMSX): il flag H usava la correzione; deve usare il nibble basso
+                            // ORIGINALE (add: >9; sub: H && <6). Verificato con ZEXDOC e FUSE.
+                            const uint8_t lo = A & 0x0F;
+                            uint8_t corr = 0, cflag = F & FLAG_C, hflag;
+                            if ((F & FLAG_H) || lo > 9) corr |= 0x06;
+                            if ((F & FLAG_C) || A > 0x99) { corr |= 0x60; cflag = FLAG_C; }
+                            if (F & FLAG_N) { hflag = ((F & FLAG_H) && lo < 6) ? FLAG_H : 0; A -= corr; }
+                            else            { hflag = (lo > 9) ? FLAG_H : 0;                  A += corr; }
+                            F = (F & FLAG_N) | cflag | hflag | sz53Table[A] | parityTable[A];
                             return 4;
                         }
                         case 5: { // CPL
@@ -670,26 +671,26 @@ int Z80::exec(uint8_t opcode) {
                     break;
 
                 case 2: {                   // JP cc,nn
-                    uint16_t nn=readByte(PC++)|(readByte(PC++)<<8);
+                    uint16_t nn=fetchWord();
                     if (checkCondition(y)) PC=nn;
                     return 10;
                 }
 
                 case 3:
                     switch (y) {
-                        case 0: { uint16_t nn=readByte(PC++)|(readByte(PC++)<<8); PC=nn; return 10; }
+                        case 0: { uint16_t nn=fetchWord(); PC=nn; return 10; }
                         case 1: return handleCB();
                         case 2: { uint8_t n=readByte(PC++); outPort(((uint16_t)A<<8)|n, A); return 11; }
                         case 3: { uint8_t n=readByte(PC++); A=inPort(((uint16_t)A<<8)|n); return 11; }
                         case 4: { uint16_t t=readWord(SP); writeWord(SP,(H<<8)|L); H=t>>8; L=t&0xFF; return 19; } // 19 cicli per EX (SP),HL
                         case 5: { uint8_t t; t=D;D=H;H=t; t=E;E=L;L=t; return 4; }
                         case 6: IFF1=IFF2=false; return 4;  // DI
-                        case 7: pendingEI=true;  return 4;  // EI
+                        case 7: IFF1=IFF2=true; pendingEI=true; return 4;  // EI (LD A,I subito dopo vede IFF2=1)
                     }
                     break;
 
                 case 4: {                   // CALL cc,nn
-                    uint16_t nn=readByte(PC++)|(readByte(PC++)<<8);
+                    uint16_t nn=fetchWord();
                     if (checkCondition(y)) { push(PC); PC=nn; return 17; }
                     return 10;
                 }
@@ -704,7 +705,7 @@ int Z80::exec(uint8_t opcode) {
                         push(v); return 11;
                     } else {
                         switch (p) {
-                            case 0: { uint16_t nn=readByte(PC++)|(readByte(PC++)<<8); push(PC); PC=nn; return 17; }
+                            case 0: { uint16_t nn=fetchWord(); push(PC); PC=nn; return 17; }
                             case 1: return handleDD();
                             case 2: return handleED();
                             case 3: return handleFD();
@@ -852,7 +853,7 @@ int Z80::executeED(uint8_t op) {
                 return 15;
             }
             case 3: {   // LD (nn),rp / LD rp,(nn)
-                uint16_t addr = readByte(PC++) | (readByte(PC++) << 8);
+                uint16_t addr = fetchWord();
                 if (y & 1) {
                     uint16_t v = readWord(addr);
                     switch (p) {
@@ -913,7 +914,7 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)+1, de=((D<<8)|E)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0);
+                { uint8_t n_=A+v; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0)|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xA8: {    // LDD
@@ -921,7 +922,7 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)-1, de=((D<<8)|E)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0);
+                { uint8_t n_=A+v; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0)|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xB0: {    // LDIR
@@ -929,8 +930,9 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)+1, de=((D<<8)|E)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV; return 21; }
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S));
+                { uint8_t n_=A+v; uint8_t xy_=(n_&FLAG_X)|((n_&0x02)<<4);
+                  if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV|xy_; return 21; }
+                  F=(F&(FLAG_C|FLAG_Z|FLAG_S))|xy_; }
                 return 16;
             }
             case 0xB8: {    // LDDR
@@ -938,8 +940,9 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)-1, de=((D<<8)|E)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV; return 21; }
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S));
+                { uint8_t n_=A+v; uint8_t xy_=(n_&FLAG_X)|((n_&0x02)<<4);
+                  if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV|xy_; return 21; }
+                  F=(F&(FLAG_C|FLAG_Z|FLAG_S))|xy_; }
                 return 16;
             }
             // CPI, CPD, CPIR, CPDR
@@ -948,7 +951,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xA9: {    // CPD
@@ -956,7 +960,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xB1: {    // CPIR
@@ -964,7 +969,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 if (bc && r!=0) { PC-=2; return 21; }
                 return 16;
             }
@@ -973,18 +979,21 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 if (bc && r!=0) { PC-=2; return 21; }
                 return 16;
             }
-            // INI, IND, INIR, INDR
+            // INI, IND, INIR, INDR / OUTI, OUTD, OTIR, OTDR
+            // FIX: prima solo B=dec8(B) e N=1; ora S/Z/Y/X da B, N dal bit 7 del dato,
+            // H=C dal riporto di k, P/V dalla parita' di (k&7)^B (comportamento reale, test FUSE).
             case 0xA2: {    // INI
                 uint8_t v=inPort(((uint16_t)B<<8)|C);
                 writeByte((H<<8)|L, v);
                 uint16_t hl=((H<<8)|L)+1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
-                F |= FLAG_N;
+                B--;
+                blockIOFlags(v, (uint16_t)v + (uint8_t)(C+1));
                 return 16;
             }
             case 0xAA: {    // IND
@@ -992,8 +1001,8 @@ int Z80::executeED(uint8_t op) {
                 writeByte((H<<8)|L, v);
                 uint16_t hl=((H<<8)|L)-1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
-                F |= FLAG_N;
+                B--;
+                blockIOFlags(v, (uint16_t)v + (uint8_t)(C-1));
                 return 16;
             }
             case 0xB2: {    // INIR
@@ -1001,8 +1010,8 @@ int Z80::executeED(uint8_t op) {
                 writeByte((H<<8)|L, v);
                 uint16_t hl=((H<<8)|L)+1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
-                F |= FLAG_N;
+                B--;
+                blockIOFlags(v, (uint16_t)v + (uint8_t)(C+1));
                 if (B != 0) { PC-=2; return 21; }
                 return 16;
             }
@@ -1011,37 +1020,36 @@ int Z80::executeED(uint8_t op) {
                 writeByte((H<<8)|L, v);
                 uint16_t hl=((H<<8)|L)-1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
-                F |= FLAG_N;
+                B--;
+                blockIOFlags(v, (uint16_t)v + (uint8_t)(C-1));
                 if (B != 0) { PC-=2; return 21; }
                 return 16;
             }
-            // OUTI, OUTD, OTIR, OTDR
             case 0xA3: {    // OUTI
                 uint8_t v=readByte((H<<8)|L);
                 uint16_t hl=((H<<8)|L)+1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
+                B--;
                 outPort(((uint16_t)B<<8)|C, v);
-                F |= FLAG_N;
+                blockIOFlags(v, (uint16_t)v + L);
                 return 16;
             }
             case 0xAB: {    // OUTD
                 uint8_t v=readByte((H<<8)|L);
                 uint16_t hl=((H<<8)|L)-1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
+                B--;
                 outPort(((uint16_t)B<<8)|C, v);
-                F |= FLAG_N;
+                blockIOFlags(v, (uint16_t)v + L);
                 return 16;
             }
             case 0xB3: {    // OTIR
                 uint8_t v=readByte((H<<8)|L);
                 uint16_t hl=((H<<8)|L)+1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
+                B--;
                 outPort(((uint16_t)B<<8)|C, v);
-                F |= FLAG_N;
+                blockIOFlags(v, (uint16_t)v + L);
                 if (B != 0) { PC-=2; return 21; }
                 return 16;
             }
@@ -1049,9 +1057,9 @@ int Z80::executeED(uint8_t op) {
                 uint8_t v=readByte((H<<8)|L);
                 uint16_t hl=((H<<8)|L)-1;
                 H=hl>>8; L=hl&0xFF;
-                B=dec8(B);
+                B--;
                 outPort(((uint16_t)B<<8)|C, v);
-                F |= FLAG_N;
+                blockIOFlags(v, (uint16_t)v + L);
                 if (B != 0) { PC-=2; return 21; }
                 return 16;
             }
@@ -1080,9 +1088,9 @@ int Z80::executeDDFD(bool isIX, uint8_t op) {
         case 0x39: { uint32_t r=idx+SP;         F=(F&(FLAG_S|FLAG_Z|FLAG_PV))|(((idx^SP^r)>>8)&FLAG_H)|((r>>16)&FLAG_C)|((r>>8)&(FLAG_Y|FLAG_X));          idx=r&0xFFFF; return 15; }
 
         // LD idx,nn / (nn)
-        case 0x21: idx = readByte(PC++) | (readByte(PC++) << 8); return 14;
-        case 0x22: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); writeWord(a,idx); return 20; }
-        case 0x2A: { uint16_t a=readByte(PC++)|(readByte(PC++)<<8); idx=readWord(a);  return 20; }
+        case 0x21: idx = fetchWord(); return 14;
+        case 0x22: { uint16_t a=fetchWord(); writeWord(a,idx); return 20; }
+        case 0x2A: { uint16_t a=fetchWord(); idx=readWord(a);  return 20; }
 
         // INC/DEC idx
         case 0x23: idx++; return 10;
@@ -1105,7 +1113,7 @@ int Z80::executeDDFD(bool isIX, uint8_t op) {
         case 0xF9: SP=idx;     return 10;
 
         // EX (SP),idx
-        case 0xE3: { uint16_t t=readWord(SP); writeWord(SP,idx); idx=t; return 19; }
+        case 0xE3: { uint16_t t=readWord(SP); writeWord(SP,idx); idx=t; return 23; }   // FIX: 23 T (erano 19)
 
         // INC/DEC (idx+d)
         case 0x34: { int8_t d=(int8_t)readByte(PC++); uint16_t a=idx+d; writeByte(a,inc8(readByte(a))); return 23; }
@@ -1132,6 +1140,11 @@ int Z80::executeDDFD(bool isIX, uint8_t op) {
         case 0x64: /* LD IXh,IXh */ return 8;
         case 0x65: idx=(idx&0x00FF)|((uint16_t)idxL<<8); return 8;
         case 0x67: idx=(idx&0x00FF)|((uint16_t)A<<8); return 8;
+        // FIX: mancavano LD IXl,B/C/D/E (DD/FD 68..6B): finivano su L
+        case 0x68: idx=(idx&0xFF00)|B; return 8;
+        case 0x69: idx=(idx&0xFF00)|C; return 8;
+        case 0x6A: idx=(idx&0xFF00)|D; return 8;
+        case 0x6B: idx=(idx&0xFF00)|E; return 8;
         case 0x6C: idx=(idx&0xFF00)|idxH; return 8;
         case 0x6D: /* LD IXl,IXl */ return 8;
         case 0x6F: idx=(idx&0xFF00)|A; return 8;
@@ -1191,8 +1204,9 @@ int Z80::executeDDFD(bool isIX, uint8_t op) {
 
         // Fallback: opcode non riconosciuto come istruzione IX/IY.
         // Lo eseguo come istruzione normale (senza prefisso).
+        // FIX: il prefisso ignorato costa comunque 4 T-state (prima andavano persi).
         default:
-            return exec(op);
+            return 4 + exec(op);
     }
 }
 
@@ -1223,7 +1237,7 @@ int Z80::executeDDFDCB(bool isIX, int8_t offset, uint8_t op) {
         uint8_t masked = val & (1 << bit);
         F = (F & FLAG_C) | FLAG_H |
             (masked ? 0 : FLAG_Z | FLAG_PV) |
-            (val & (FLAG_Y | FLAG_X)) |
+            ((addr >> 8) & (FLAG_Y | FLAG_X)) |      // X/Y dal byte alto dell'indirizzo
             (masked & FLAG_S);
         return 20;
     } else if ((op & 0xC0) == 0x80) {      // RES

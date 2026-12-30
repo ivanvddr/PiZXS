@@ -75,7 +75,7 @@ public:
     uint8_t  IM;
     bool     pendingNMI;
     bool     pendingINT;
-    bool     pendingEI;      //EI ritarda di un'istruzione
+    bool     pendingEI;      // EI: IFF1/IFF2 gia' a 1, ma l'INT e' accettato solo dopo l'istruzione successiva
     uint8_t  intVector;
 
     // --- Setter aggiuntivi per il loader di snapshot (.z80) ---
@@ -116,7 +116,17 @@ private:
         if (writeMem) writeMem(addr, value);
     }
     inline uint16_t readWord(uint16_t addr) {
-        return readByte(addr) | (readByte(addr + 1) << 8);
+        const uint8_t lo = readByte(addr);
+        const uint8_t hi = readByte(addr + 1);
+        return lo | (hi << 8);
+    }
+    // Operando a 16 bit dopo l'opcode. Prima era scritto come
+    // readByte(PC++) | (readByte(PC++) << 8): due modifiche di PC nella stessa
+    // espressione = comportamento indefinito in C++ (l'ordine dipende dal compilatore).
+    inline uint16_t fetchWord() {
+        const uint8_t lo = readByte(PC++);
+        const uint8_t hi = readByte(PC++);
+        return lo | (hi << 8);
     }
     inline void writeWord(uint16_t addr, uint16_t value) {
         writeByte(addr,     value & 0xFF);
@@ -145,6 +155,8 @@ private:
     void    add16(uint16_t* reg, uint16_t v);
     void    adc16(uint16_t v);
     void    sbc16(uint16_t v);
+
+    void    blockIOFlags(uint8_t value, uint16_t k);
 
     uint8_t inc8(uint8_t v);
     uint8_t dec8(uint8_t v);

@@ -93,6 +93,66 @@ void ZXLoader::closeFilesystem() {
 }
 
 // ============================================================================
+// ROM di sistema 48K: SD + fallback LittleFS
+// ============================================================================
+
+bool ZXLoader::leggiROMSistema(File& f, uint8_t* dest, size_t size, const char* origine) {
+    const size_t letti = f.read(dest, size);
+    f.close();
+    if (letti != size) {
+        Serial.printf("[ZXLoader] ROM %s scartata: %u/%u byte\n", origine,
+                      (unsigned)letti, (unsigned)size);
+        return false;
+    }
+    Serial.printf("[ZXLoader] ROM 48K caricata da %s\n", origine);
+    return true;
+}
+
+bool ZXLoader::caricaROMSistema(uint8_t* dest, size_t size) {
+    // 1) SD: riusa il montaggio del browser se c'e', altrimenti la monta ora
+    const bool sdGiaMontata = (_currentFS == ZXFS_SD);
+    if (sdGiaMontata || initSD()) {
+        if (_currentFS == ZXFS_NONE) {
+            _currentFS = ZXFS_SD;
+            _filesystemReady = true;
+        }
+        File f = SD.open(ZX_SYSTEM_ROM_PATH, "r");
+        if (f && leggiROMSistema(f, dest, size, "SD " ZX_SYSTEM_ROM_PATH)) {
+            return true;
+        }
+        if (!f) {
+            Serial.println("[ZXLoader] ROM non trovata su SD (" ZX_SYSTEM_ROM_PATH "), provo LittleFS...");
+        }
+    } else {
+        Serial.println("[ZXLoader] SD non disponibile per la ROM, provo LittleFS...");
+    }
+
+    // 2) Fallback LittleFS: stesso percorso della SD, poi quello delle versioni precedenti
+    if (!LittleFS.begin()) {
+        Serial.println("[ZXLoader] ERRORE: LittleFS non disponibile.");
+        return false;
+    }
+    if (_currentFS == ZXFS_NONE) {
+        _currentFS = ZXFS_LITTLEFS;
+        _filesystemReady = true;
+    }
+    static const char* const percorsi[] = { ZX_SYSTEM_ROM_PATH, ZX_SYSTEM_ROM_LEGACY };
+    for (const char* percorso : percorsi) {
+        File f = LittleFS.open(percorso, "r");
+        if (!f) {
+            continue;
+        }
+        char origine[48];
+        snprintf(origine, sizeof(origine), "LittleFS %s", percorso);
+        if (leggiROMSistema(f, dest, size, origine)) {
+            return true;
+        }
+    }
+    Serial.println("[ZXLoader] ERRORE: rom48.rom non trovata ne' su SD ne' in LittleFS.");
+    return false;
+}
+
+// ============================================================================
 // Selezione / caricamento — dispatch per estensione
 // ============================================================================
 
@@ -280,6 +340,17 @@ bool ZXLoader::leggiHeaderBase(File& f, uint8_t rawHeader[30]) {
     _state.IFF2 = rawHeader[28] != 0;
     _state.IM = rawHeader[29] & 0x03;
 
+    // Joystick (bit 6-7), stessa interpretazione di libspectrum/Fuse. Il valore 0 (Cursor) NON
+    // viene applicato: e' anche il valore "nessuna informazione" della maggior parte dei .z80 v1
+    // (es. Atic Atac, Knight Lore), e i giochi fermi al menu fanno scegliere il controllo li':
+    // si resta sull'interfaccia attuale (Kempston di default, o quella scelta col pulsante).
+    switch (rawHeader[29] >> 6) {
+        case 0:  _state.joystick = -1;              break;
+        case 1:  _state.joystick = ZXJOY_KEMPSTON;  break;
+        case 2:  _state.joystick = ZXJOY_SINCLAIR2; break;   // "Sinclair 2 left": tasti 1-5
+        default: _state.joystick = ZXJOY_SINCLAIR1; break;   // "Sinclair 2 right": tasti 6-0
+    }
+
     _state.valid = true;
     return true;
 }
@@ -303,6 +374,20 @@ bool ZXLoader::caricaV2V3(File& f, const uint8_t rawHeader[30]) {
 
     _snapVersion = (extraLen == 23) ? 2 : 3;
     _state.PC = extra[0] | (extra[1] << 8);
+
+    // v3: il valore 2 del joystick significa "tasti definiti dall'utente"; le mappature (riga,
+    // maschera) sono all'offset 23+8 dell'header aggiuntivo. Se sono quelle predefinite
+    // (1,2,3,4,5 per sinistra, destra, giu', su, fuoco) equivalgono a Sinclair 2; altrimenti
+    // l'interfaccia resta quella scelta col pulsante.
+    if (_snapVersion == 3 && (rawHeader[29] >> 6) == 2) {
+        static const uint16_t sinclair2Keys[5] = {0x0103, 0x0203, 0x0403, 0x0803, 0x1003};
+        bool isSinclair2 = extraLen >= 23 + 18;
+        for (int i = 0; i < 5 && isSinclair2; i++) {
+            const uint16_t key = extra[23 + 8 + 2 * i] | (extra[23 + 9 + 2 * i] << 8);
+            isSinclair2 = (key == sinclair2Keys[i]);
+        }
+        _state.joystick = isSinclair2 ? ZXJOY_SINCLAIR2 : -1;
+    }
 
     uint8_t hwMode = extra[2];
     bool is48k = (_snapVersion == 2) ? (hwMode <= 1 || hwMode == 3)

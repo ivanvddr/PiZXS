@@ -75,6 +75,10 @@ public:
     // via LUT di palette e lo invia al display via DMA a strisce.
     void task();
 
+    // Da core0: messaggio temporaneo nel bordo inferiore (es. interfaccia joystick).
+    // Lo disegna core1 al frame successivo; scaduto, torna il colore del bordo.
+    void postMessage(const char* text, uint32_t durationMs);
+
 private:
 
     uint8_t  fb4[2][ZX_FB_BYTES];     // due framebuffer 4bpp (24KB cad.)
@@ -92,6 +96,15 @@ private:
     static const int OFFSET_Y = (240 - ZX_SCREEN_H) / 2;  // 24px
 
     void expandAndPush(uint8_t idx);
+
+    // Messaggio: scritto da core0 (testo + sequenza), mostrato da core1
+    volatile char     msgText[32] = {0};
+    volatile uint32_t msgDurationMs = 0;
+    volatile uint32_t msgSeq = 0;
+    uint32_t msgShownSeq = 0;      // solo core1
+    uint32_t msgUntilMs = 0;       // solo core1
+    bool     msgVisible = false;   // solo core1
+    void serviceMessage();         // core1, dentro expandAndPush()
 };
 
 extern ZXDisplay zxDisplay;

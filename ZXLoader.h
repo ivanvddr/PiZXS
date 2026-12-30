@@ -77,6 +77,7 @@
 #include "LittleFS.h"
 #include <SD.h>
 #include "Z80.h"
+#include "joystick_config.h"
 
 // ============================================================================
 // Filesystem
@@ -100,6 +101,13 @@ enum ZXFSType {
 #define ZX_RAM_BASE   0x4000u
 #define ZX_RAM_SIZE   49152u
 
+// ROM di sistema 48K (BIOS + BASIC, 16384 byte).
+// Cercata prima su SD in ZX_SYSTEM_ROM_PATH, poi in LittleFS nello stesso percorso e infine
+// in ZX_SYSTEM_ROM_LEGACY (posizione delle versioni precedenti: la flash gia' caricata funziona).
+#define ZX_SYSTEM_ROM_DIR     "/PiZXS/rom"
+#define ZX_SYSTEM_ROM_PATH    ZX_SYSTEM_ROM_DIR "/rom48.rom"
+#define ZX_SYSTEM_ROM_LEGACY  "/rom48.rom"
+
 // Indirizzo della routine ROM LD-BYTES (48K), punto di aggancio del trap.
 #define ZX_LD_BYTES_ADDR   0x0556u
 
@@ -119,6 +127,7 @@ struct ZXSnapshotState {
     bool     IFF1, IFF2;
     uint8_t  IM;
     uint8_t  borderColor;
+    int8_t   joystick = -1;   // ZXJoyMode dichiarato nell'header .z80, -1 = sconosciuto
     bool     valid = false;
 };
 
@@ -151,6 +160,12 @@ public:
     bool fileExists(const char* path);
     void closeFilesystem();
 
+    // ROM di sistema 48K: SD (ZX_SYSTEM_ROM_PATH), fallback LittleFS (stesso percorso, poi
+    // ZX_SYSTEM_ROM_LEGACY). Richiede esattamente 'size' byte; un file piu' corto viene scartato
+    // e si passa alla sorgente successiva. Se nessun filesystem era montato, resta montato
+    // quello da cui e' stata letta la ROM.
+    bool caricaROMSistema(uint8_t* dest, size_t size);
+
     // -----------------------------------------------------------------------
     // Selezione e caricamento — rileva .z80 vs .tap dall'estensione
     // -----------------------------------------------------------------------
@@ -162,6 +177,12 @@ public:
     void scaricaROM();
 
     ZXMediaType getTipoMedia() const { return _mediaType; }
+
+    // Interfaccia joystick dichiarata dallo snapshot .z80 caricato (ZXJoyMode), -1 se
+    // sconosciuta, non definita in modo standard o se il media non e' uno snapshot.
+    int8_t getJoystickSnapshot() const {
+        return (_mediaType == ZXMEDIA_SNAPSHOT && _state.valid) ? _state.joystick : -1;
+    }
 
     // -----------------------------------------------------------------------
     // Avvio trasparente: fa la cosa giusta a seconda del tipo di file.
@@ -289,6 +310,7 @@ private:
     char     _selectedROMPath[128] = {0};
 
     bool initSD();
+    bool leggiROMSistema(File& f, uint8_t* dest, size_t size, const char* origine);
     void estraiNomeROM(const char* path);
     bool haEstensione(const char* path, const char* ext) const;
 };

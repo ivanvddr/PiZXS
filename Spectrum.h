@@ -22,8 +22,11 @@
  * Questo replica fedelmente il comportamento hardware eliminando i cursori
  * spurii nel BASIC e gli artefatti nel listing.
  *
- * La classe Z80 deve essere quella di PiMSX patchata secondo Z80_PATCH.md
- * (IO callback a 16 bit di porta).
+ * La classe Z80 e' quella di PiMSX (con le correzioni ZEXDOC) con le callback I/O
+ * a 16 bit di porta; verificata con ZEXDOC/ZEXALL e con la suite FUSE (T-state inclusi).
+ *
+ * Audio e tempo reale: il beeper va ad AudioOut (fronti al T-state esatto) e runFrame()
+ * chiama audioOut.pace() ogni AUDIO_PACE_TSTATES: e' il DMA audio a dettare i 50 Hz.
  */
 
 #ifndef SPECTRUM_H
@@ -37,8 +40,12 @@ class Spectrum {
 public:
     Spectrum();
 
-    // Carica la ROM da LittleFS ("/rom48.rom") e inizializza la CPU.
+    // Inizializza la CPU. La ROM va caricata PRIMA in romData() (ZXLoader::caricaROMSistema:
+    // SD /PiZXS/rom/rom48.rom con fallback LittleFS).
     bool begin();
+
+    static const size_t ROM_SIZE = 16384;
+    uint8_t* romData() { return romBuf; }
 
     void resetMachine();
 
@@ -58,15 +65,14 @@ public:
     // Joystick Kempston: bit0=right,1=left,2=down,3=up,4=fire
     void setKempston(uint8_t mask);
 
+    // Joystick Sinclair/Cursor: righe della matrice (bit=0 premuto) messe in AND con la
+    // tastiera PS/2, cosi' joystick e tastiera non si cancellano a vicenda
+    void setJoystickKeys(const uint8_t rows[8]);
+
     // Accessori per diagnostica / snapshot loader futuro
     const uint8_t* screenMemory() const { return ram; }
     uint8_t        getBorder()    const { return borderColor; }
     uint32_t       getFrameCounter() const { return frameCounter; }
-
-    // Interfaccia audio per ZXAudio (IRQ DMA su core1)
-    int acquireReadyAudioBuffer();
-    const uint16_t* audioBuffer(int idx) const { return audioBuf[idx]; }
-    static const int AUDIO_BUFFER_LEN = AUDIO_SAMPLES_PER_FRAME;
 
     Z80      cpu;
     uint8_t  ram[49152];   // pubblico per accesso diretto da decodeScanline
@@ -74,23 +80,18 @@ public:
     void setBorder(uint8_t color) { borderColor = color & 0x07; }
 
 private:
-    uint8_t  romBuf[16384];
+    uint8_t  romBuf[ROM_SIZE];
 
     uint8_t  keyboardMatrix[8];
+    uint8_t  joystickMatrix[8];
     uint8_t  kempstonState;
 
     uint8_t  borderColor;
     uint32_t frameCounter;
 
-    uint32_t frameStartCycles;
-    int      lastEdgeTstate;
+    uint32_t frameStartCycles;   // T-state assoluto (cpu.totalCycles) dell'INT di questo frame
+    int      frameCarry;         // T-state eseguiti oltre la fine del frame precedente
     uint8_t  lastBeeperLevel;
-
-    uint16_t audioBuf[2][AUDIO_SAMPLES_PER_FRAME];
-    volatile uint8_t audioWriteIdx;
-    volatile bool    audioReady[2];
-
-    void generateAudioUpTo(int tstateRelative);
 };
 
 extern Spectrum spectrum;

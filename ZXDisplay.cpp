@@ -117,9 +117,14 @@ void ZXDisplay::expandAndPush(uint8_t idx) {
 
     tft.startWrite();
 
+    // Messaggio a tempo nel bordo inferiore: finche' e' visibile quella fascia non si ridisegna
+    serviceMessage();
+
     // Border (4 rettangoli solidi attorno all'area 256x192)
     tft.fillRect(0,              0,           320,      OFFSET_Y,     borderColor565);
-    tft.fillRect(0,              240-OFFSET_Y,320,      OFFSET_Y,     borderColor565);
+    if (!msgVisible) {
+        tft.fillRect(0,          240-OFFSET_Y,320,      OFFSET_Y,     borderColor565);
+    }
     tft.fillRect(0,              OFFSET_Y,    OFFSET_X, ZX_SCREEN_H,  borderColor565);
     tft.fillRect(320-OFFSET_X,  OFFSET_Y,    OFFSET_X, ZX_SCREEN_H,  borderColor565);
 
@@ -149,4 +154,46 @@ void ZXDisplay::expandAndPush(uint8_t idx) {
     }
 
     tft.endWrite();
+}
+
+// ---------------------------------------------------------------------------
+// Messaggio temporaneo nel bordo inferiore (come PiMSX / Pi64)
+// ---------------------------------------------------------------------------
+void ZXDisplay::postMessage(const char* text, uint32_t durationMs) {
+    size_t i = 0;
+    for (; text[i] && i < sizeof(msgText) - 1; i++) {
+        msgText[i] = text[i];
+    }
+    msgText[i] = 0;
+    msgDurationMs = durationMs;
+    __sync_synchronize();          // testo visibile a core1 prima del nuovo numero di sequenza
+    msgSeq = msgSeq + 1;
+}
+
+void ZXDisplay::serviceMessage() {
+    const uint32_t seq = msgSeq;
+    if (seq != msgShownSeq) {
+        __sync_synchronize();
+        char text[sizeof(msgText)];
+        for (size_t i = 0; i < sizeof(text); i++) {
+            text[i] = msgText[i];
+        }
+        text[sizeof(text) - 1] = 0;
+        msgShownSeq = seq;
+
+        // fascia nera con testo giallo, disegnata una volta sola
+        const int y0 = 240 - OFFSET_Y;
+        tft.fillRect(0, y0, 320, OFFSET_Y, TFT_BLACK);
+        tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+        tft.setTextSize(2);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString(text, 160, y0 + OFFSET_Y / 2);
+        tft.setTextDatum(TL_DATUM);
+        tft.setTextSize(1);
+
+        msgUntilMs = millis() + msgDurationMs;
+        msgVisible = true;
+    } else if (msgVisible && (int32_t)(millis() - msgUntilMs) >= 0) {
+        msgVisible = false;        // expandAndPush() ridisegna il bordo inferiore
+    }
 }

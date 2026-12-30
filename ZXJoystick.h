@@ -13,11 +13,10 @@
  * Vedi la licenza GPLv3 per maggiori dettagli.
  *
  * ZXJoystick.h
- * Joystick Kempston (porta 0x1F) pilotato da una semplice schedina
- * direzionale passiva a 5 vie + fire, contatti verso GND, pull-up interni.
- *
- * Formato Kempston (bit=1 significa "attivo"):
- *   bit0=RIGHT  bit1=LEFT  bit2=DOWN  bit3=UP  bit4=FIRE
+ * Joystick fisico (5 vie + fire, contatti verso GND) letto con FunduinoJoystick,
+ * collegato all'interfaccia scelta con il pulsante di switch (JoystickRouter):
+ *   KEMPSTON   -> porta 0x1F (bit0=RIGHT 1=LEFT 2=DOWN 3=UP 4=FIRE, bit=1 attivo)
+ *   SINCLAIR 1 -> tasti 6-0, SINCLAIR 2 -> tasti 1-5, CURSOR -> tasti 5-8 e 0
  */
 
 #ifndef ZX_JOYSTICK_H
@@ -25,26 +24,22 @@
 
 #include <Arduino.h>
 #include "ZXConfig.h"
+#include "joystick_config.h"
+#include "FunduinoJoystick.h"
 
 class ZXJoystick {
 public:
     void begin();   // da chiamare da core0 (setup())
-    void poll();    // da chiamare nel loop di core0: legge i pin e aggiorna spectrum.setKempston()
-    inline uint8_t joystickReadHardware() {
-        uint8_t state = 0xFF;
+    void poll();    // nel loop di core0, una volta per frame: aggiorna Kempston o i tasti dell'interfaccia
 
-        if (digitalRead(PIN_JOY_UP)    == LOW) state &= ~0x01;
-        if (digitalRead(PIN_JOY_DOWN)  == LOW) state &= ~0x02;
-        if (digitalRead(PIN_JOY_LEFT)  == LOW) state &= ~0x04;
-        if (digitalRead(PIN_JOY_RIGHT) == LOW) state &= ~0x08;
-        if (digitalRead(PIN_JOY_FIRE) == LOW) state &= ~0x10;
-
-        return state;
-    };
+    // Stato grezzo per menu e browser (formato FunduinoJoystick, bit=0 premuto):
+    // bit0=UP 1=DOWN 2=LEFT 3=RIGHT 4=FIRE
+    inline uint8_t joystickReadHardware() { return joy.read(); }
 
 private:
-    uint8_t lastMask = 0;
-    uint8_t debounceMask = 0; // letture grezze del ciclo precedente, per un debounce minimo
+    FunduinoJoystick joy{JOYSTICK_PORT_1};
+    uint8_t lastState = 0xFF;
+    uint8_t lastMode  = 0xFF;
 };
 
 extern ZXJoystick zxJoystick;

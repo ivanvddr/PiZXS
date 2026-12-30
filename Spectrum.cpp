@@ -15,7 +15,7 @@
 
 #include "Spectrum.h"
 #include "ZXDisplay.h"   // necessario per decodeScanline/commitFrame dentro runFrame()
-#include <LittleFS.h>
+#include "AudioOut.h"
 
 Spectrum spectrum;
 
@@ -36,32 +36,17 @@ Spectrum::Spectrum() {
     memset(ram, 0, sizeof(ram));
     memset(romBuf, 0, sizeof(romBuf));
     for (int i = 0; i < 8; i++) keyboardMatrix[i] = 0xFF;
+    for (int i = 0; i < 8; i++) joystickMatrix[i] = 0xFF;
     kempstonState  = 0;
     borderColor    = 7;
     frameCounter   = 0;
     frameStartCycles = 0;
-    lastEdgeTstate = 0;
+    frameCarry     = 0;
     lastBeeperLevel = 0;
-    audioWriteIdx  = 0;
-    audioReady[0]  = audioReady[1] = false;
 }
 
 bool Spectrum::begin() {
-    if (!LittleFS.begin()) {
-        Serial.println("[Spectrum] ERRORE: LittleFS.begin() fallito");
-        return false;
-    }
-    File f = LittleFS.open("/rom48.rom", "r");
-    if (!f) {
-        Serial.println("[Spectrum] ERRORE: /rom48.rom non trovata in LittleFS.");
-        return false;
-    }
-    size_t n = f.read(romBuf, sizeof(romBuf));
-    f.close();
-    if (n != sizeof(romBuf))
-        Serial.printf("[Spectrum] ROM parziale (%u/%u byte)\n",
-                      (unsigned)n, (unsigned)sizeof(romBuf));
-
+    // La ROM e' gia' in romBuf (ZXLoader::caricaROMSistema, chiamato da ZXsetup()).
     cpu.begin(Spectrum::memRead, Spectrum::memWrite,
               Spectrum::ioRead,  Spectrum::ioWrite);
     resetMachine();
@@ -74,6 +59,11 @@ void Spectrum::resetMachine() {
     memset(ram, 0, sizeof(ram));
     borderColor  = 7;
     frameCounter = 0;
+    frameCarry   = 0;
+    if (lastBeeperLevel) {
+        lastBeeperLevel = 0;
+        audioOut.beeperEdge(cpu.totalCycles, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -101,12 +91,15 @@ uint8_t Spectrum::ioRead(uint16_t port) {
         uint8_t row = 0x1F;
         for (int i = 0; i < 8; i++) {
             if (!(hi & (1 << i)))
-                row &= (spectrum.keyboardMatrix[i] & 0x1F);
+                row &= (spectrum.keyboardMatrix[i] & spectrum.joystickMatrix[i] & 0x1F);
         }
         return row | 0xE0;   // bit7-5=1 (EAR alto = no cassetta)
     }
-    if ((port & 0xFF) == 0x1F)
-        return spectrum.kempstonState;  // Kempston
+    // Kempston: l'interfaccia reale decodifica solo A5 bassa, quindi risponde anche a porte
+    // diverse da 0x1F (es. 0xDF) che alcuni giochi usano. Prima: solo (port & 0xFF) == 0x1F,
+    // e per quei giochi il joystick "non c'era".
+    if ((port & 0x20) == 0)
+        return spectrum.kempstonState;
 
     return 0xFF;
 }
@@ -117,30 +110,13 @@ void Spectrum::ioWrite(uint16_t port, uint8_t val) {
         spectrum.borderColor = val & 0x07;
         uint8_t beeperBit    = (val >> 4) & 0x01;
 
-        uint32_t nowAbs = spectrum.cpu.totalCycles;
-        int nowRel = (int)(nowAbs - spectrum.frameStartCycles);
-        if (nowRel < 0) nowRel = 0;
-        if (nowRel > TSTATES_PER_FRAME) nowRel = TSTATES_PER_FRAME;
-
-        spectrum.generateAudioUpTo(nowRel);
-        spectrum.lastBeeperLevel = beeperBit;
+        // Fronte del beeper: AudioOut chiude l'audio fino a questo T-state con il livello
+        // precedente (integrazione esatta, nessun legame con i confini del frame)
+        if (beeperBit != spectrum.lastBeeperLevel) {
+            spectrum.lastBeeperLevel = beeperBit;
+            audioOut.beeperEdge(spectrum.cpu.totalCycles, beeperBit);
+        }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Audio event-driven
-// ---------------------------------------------------------------------------
-
-void Spectrum::generateAudioUpTo(int tstateRelative) {
-    int sFrom = (lastEdgeTstate * (int)AUDIO_SAMPLES_PER_FRAME) / TSTATES_PER_FRAME;
-    int sTo   = (tstateRelative * (int)AUDIO_SAMPLES_PER_FRAME) / TSTATES_PER_FRAME;
-    if (sTo > (int)AUDIO_SAMPLES_PER_FRAME) sTo = AUDIO_SAMPLES_PER_FRAME;
-
-    uint16_t level = lastBeeperLevel ? 200u : 56u;
-    for (int s = sFrom; s < sTo; s++)
-        audioBuf[audioWriteIdx][s] = level;
-
-    lastEdgeTstate = tstateRelative;
 }
 
 // ---------------------------------------------------------------------------
@@ -157,23 +133,34 @@ void Spectrum::generateAudioUpTo(int tstateRelative) {
 // ---------------------------------------------------------------------------
 
 void Spectrum::runFrame() {
-    frameStartCycles = cpu.totalCycles;
-    lastEdgeTstate   = 0;
+    // Il frame inizia all'INT; i T-state gia' eseguiti oltre la fine del frame precedente
+    // (un'istruzione non si spezza) vengono contati qui, cosi' il periodo dell'INT resta
+    // esattamente 69888 T-state e il tempo emulato non deriva rispetto all'audio.
+    int executed = frameCarry;
+    frameStartCycles = cpu.totalCycles - (uint32_t)frameCarry;
 
-    // INT di fine quadro ULA (IM1 -> 0x0038), one-shot flag nella classe Z80
+    // INT di fine quadro ULA (IM1 -> 0x0038). Sulla macchina vera /INT resta basso solo
+    // ULA_INT_TSTATES T-state: se la CPU ha gli interrupt disabilitati in quel momento,
+    // l'INT di questo frame va perso (prima restava in attesa fino al successivo EI).
     cpu.triggerINT();
+    bool intLineActive = true;
 
     const bool flashInvert = (frameCounter >> 4) & 1;
 
-    int executed      = 0;
     int currentLine   = 0;
     int nextLineT     = ULA_DISPLAY_START;  // T-state della prossima riga da decodificare
+    int nextPaceT     = AUDIO_PACE_TSTATES; // prossimo punto di sincronizzazione con l'audio
 
     while (executed < (int)TSTATES_PER_FRAME) {
 
         int t = cpu.step();
         if (t <= 0) t = 4;  // guardia anti-freeze per HALT buggy
         executed += t;
+
+        if (intLineActive && executed >= ULA_INT_TSTATES) {
+            intLineActive = false;
+            cpu.pendingINT = false;     // non accettato entro la finestra: perso, come sull'hardware
+        }
 
         // Decodifica scanline nel momento esatto in cui la ULA le avrebbe lette.
         // Il while gestisce il caso (raro) in cui un'istruzione lunga supera
@@ -182,6 +169,14 @@ void Spectrum::runFrame() {
             zxDisplay.decodeScanline(currentLine, ram, borderColor, flashInvert);
             currentLine++;
             nextLineT += ULA_LINE_TSTATES;
+        }
+
+        // AUDIO + TEMPO REALE: ogni 8 righe (~0.5 ms) il beeper produce i campioni del tempo
+        // emulato e l'emulazione si allinea al DMA audio (aspetta se e' in anticipo).
+        if (executed >= nextPaceT) {
+            audioOut.advanceTo(cpu.totalCycles);
+            audioOut.pace();
+            nextPaceT += AUDIO_PACE_TSTATES;
         }
     }
 
@@ -195,26 +190,8 @@ void Spectrum::runFrame() {
     // Commit del framebuffer: core1 puo' ora pusharlo al display
     zxDisplay.commitFrame(borderColor);
 
-    // Chiude il buffer audio e lo rende disponibile per il DMA audio
-    generateAudioUpTo(TSTATES_PER_FRAME);
-    audioReady[audioWriteIdx] = true;
-    audioWriteIdx ^= 1;
-
+    frameCarry = executed - (int)TSTATES_PER_FRAME;
     frameCounter++;
-}
-
-// ---------------------------------------------------------------------------
-// Audio buffer
-// ---------------------------------------------------------------------------
-
-int Spectrum::acquireReadyAudioBuffer() {
-    for (int i = 0; i < 2; i++) {
-        if (audioReady[i]) {
-            audioReady[i] = false;
-            return i;
-        }
-    }
-    return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -229,4 +206,8 @@ void Spectrum::setKey(uint8_t row, uint8_t bit, bool pressed) {
 
 void Spectrum::setKempston(uint8_t mask) {
     kempstonState = mask;
+}
+
+void Spectrum::setJoystickKeys(const uint8_t rows[8]) {
+    for (int i = 0; i < 8; i++) joystickMatrix[i] = rows[i];
 }
